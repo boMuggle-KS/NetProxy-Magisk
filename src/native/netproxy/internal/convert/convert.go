@@ -40,6 +40,14 @@ func Link(ctx context.Context, link string, allowInsecure bool) (provider.ParseR
 	if allowInsecure {
 		applyAllowInsecure(&document)
 	}
+	document, report := provider.SanitizeSIP003(document)
+	if len(document.Outbounds) == 0 {
+		diagnostic := provider.Diagnostic{Source: sourceLabel(link), Code: "link.invalid", Message: "no supported nodes found"}
+		if len(report.Dropped) > 0 {
+			diagnostic.Message = report.Dropped[0].Message
+		}
+		return provider.ParseResult{Diagnostics: []provider.Diagnostic{diagnostic}}, &DiagnosticsError{Diagnostics: []provider.Diagnostic{diagnostic}}
+	}
 	if err := provider.Validate(document); err != nil {
 		diagnostic := provider.Diagnostic{Source: sourceLabel(link), Code: "link.invalid", Message: err.Error()}
 		return provider.ParseResult{Diagnostics: []provider.Diagnostic{diagnostic}}, &DiagnosticsError{Diagnostics: []provider.Diagnostic{diagnostic}}
@@ -87,6 +95,7 @@ func Content(ctx context.Context, content string, allowInsecure bool) (provider.
 }
 
 func parseClash(ctx context.Context, content string, allowInsecure bool) (provider.ParseResult, error) {
+	content = normalizeClashSIP003Aliases(content)
 	var config providerparser.ClashConfig
 	if err := yaml.Unmarshal([]byte(content), &config); err != nil {
 		diagnostic := provider.Diagnostic{Code: "clash.invalid", Message: err.Error()}
@@ -143,6 +152,8 @@ func finish(document provider.Document, diagnostics []provider.Diagnostic, allow
 	if allowInsecure {
 		applyAllowInsecure(&document)
 	}
+	document, report := provider.SanitizeSIP003(document)
+	diagnostics = append(diagnostics, report.Dropped...)
 	if len(document.Outbounds)+len(document.Endpoints) == 0 {
 		if len(diagnostics) == 0 {
 			diagnostics = append(diagnostics, provider.Diagnostic{Code: "input.no_nodes", Message: "no supported nodes found"})
