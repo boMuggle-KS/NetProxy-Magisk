@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Fanju6/NetProxy-Magisk/src/native/netproxy/internal/catalog"
 	moduleconfig "github.com/Fanju6/NetProxy-Magisk/src/native/netproxy/internal/config"
 	"github.com/Fanju6/NetProxy-Magisk/src/native/netproxy/internal/inbound"
 	"github.com/Fanju6/NetProxy-Magisk/src/native/netproxy/internal/logfile"
@@ -645,9 +646,10 @@ func restoreReloadState(_ context.Context, options Options, pid int, startedAt, 
 }
 
 func cleanupRuntimeFiles(options Options) {
-	for _, name := range []string{"providers.json", "outbounds.json", "inbound.json"} {
+	for _, name := range []string{"providers.json", "outbounds.json", "inbound.json", "provider-sanitize.json"} {
 		_ = os.Remove(filepath.Join(options.RuntimeDir, name))
 	}
+	catalog.CleanupRuntimeProviders(options.RuntimeDir)
 }
 
 func logService(options Options, level, event, result, format string, args ...any) {

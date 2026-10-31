@@ -375,6 +375,8 @@ Go 生命周期控制器通过 `-c config/singbox/config.json` 加载静态配�
 - `providers.json`：Catalog Local Provider 投影。
 - `outbounds.json`：Auto/Select/Proxy 出站图。
 - `inbound.json`：由 `config/inbound/inbound.json` 当前后端生成的唯一受管透明代理入站。
+- 订阅导入会把 SIP003 插件名规范为 sing-box 内置名（`simple-obfs` → `obfs-local`）；未知插件节点在导入时跳过并写诊断，不写回订阅原始内容。
+- 启动生成运行时 Provider 时，旧 Provider 中仍有别名或不支持插件的不改写 Catalog，而是把净化后的副本写入 `runtime/providers/<group-id>.json`，并在 `runtime/provider-sanitize.json` 记录分组。该类分组的订阅更新必须显式重载核心，不能依赖 Local Provider 文件监听。
 
 主配置包含日志、实验特性/Clash API、DNS、用户入站、路由、HTTP Client 和 Service API。Android 的分区是 `config list` 返回的逻辑文档，不对应额外磁盘文件；完整编辑入口保留所有受核心支持的字段。运行时文件由 Go 生成并只读展示。
 

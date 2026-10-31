@@ -134,6 +134,13 @@ func writeOfflineDelayConfig(
 	port int,
 	secret string,
 ) (string, error) {
+	document, report := provider.SanitizeSIP003(document)
+	if len(document.Outbounds)+len(document.Endpoints) == 0 {
+		if len(report.Dropped) > 0 {
+			return "", errors.New(report.Dropped[0].Message)
+		}
+		return "", errors.New("节点没有可用的出站")
+	}
 	providerPath := filepath.Join(sessionDir, "provider.json")
 	if err := provider.SaveAtomic(ctx, providerPath, document); err != nil {
 		return "", fmt.Errorf("写入离线测速 Provider: %w", err)

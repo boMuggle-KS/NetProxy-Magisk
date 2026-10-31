@@ -387,6 +387,10 @@ func BuildRuntime(ctx context.Context, options RuntimeOptions) (RuntimeResult, e
 	if err != nil {
 		return RuntimeResult{}, err
 	}
+	groups, err = prepareRuntimeProviders(ctx, filepath.Dir(options.ProvidersOutput), groups)
+	if err != nil {
+		return RuntimeResult{}, err
+	}
 	if len(groups) == 0 {
 		if !options.AllowEmpty {
 			return RuntimeResult{}, errors.New("Catalog 中没有可用节点，请先导入单节点、文件或订阅")

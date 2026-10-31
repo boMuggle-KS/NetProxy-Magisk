@@ -145,6 +145,7 @@ func Prepare(ctx context.Context, options Options, allowEmpty bool) (PrepareResu
 	if err != nil {
 		return PrepareResult{}, err
 	}
+	logRuntimeProviderSanitization(options, filepath.Dir(providers))
 	network, err := configuredNetwork(ctx, options)
 	if err != nil {
 		return PrepareResult{}, err
@@ -166,6 +167,30 @@ func Prepare(ctx context.Context, options Options, allowEmpty bool) (PrepareResu
 		logService(options, "WARN", "inbound.package", "skipped", "分应用代理跳过未安装应用: %s", ref.String())
 	}
 	return PrepareResult{RuntimeResult: runtime, Providers: providers, Outbounds: outbounds, Inbound: inboundPath, Backend: config.Backend, Network: &network}, nil
+}
+
+// logRuntimeProviderSanitization 把运行时 Provider 净化结果写入服务日志。
+func logRuntimeProviderSanitization(options Options, runtimeDir string) {
+	manifest, err := catalog.ReadRuntimeSanitizeManifest(runtimeDir)
+	if err != nil {
+		return
+	}
+	for _, group := range manifest.Groups {
+		if len(group.Normalized) > 0 {
+			logService(options, "INFO", "catalog.runtime", "normalized",
+				"分组 %s 有 %d 个节点把 SIP003 插件名规范化为 obfs-local: %s",
+				group.Name, len(group.Normalized), strings.Join(group.Normalized, ", "))
+		}
+		if len(group.Dropped) > 0 {
+			tags := make([]string, 0, len(group.Dropped))
+			for _, diagnostic := range group.Dropped {
+				tags = append(tags, diagnostic.Source)
+			}
+			logService(options, "WARN", "catalog.runtime", "skipped",
+				"分组 %s 有 %d 个节点使用了 sing-box 不支持的 SIP003 插件，已在运行时跳过: %s",
+				group.Name, len(group.Dropped), strings.Join(tags, ", "))
+		}
+	}
 }
 
 func (options Options) updateSelection(ctx context.Context, selection moduleconfig.Selection) error {
@@ -586,6 +611,12 @@ func applyCatalogChange(ctx, localContext context.Context, options Options, save
 	}
 	if runtimeTag == "" {
 		return subscription.RuntimeSyncNotRunning, true, StopService(ctx, options)
+	}
+	// 运行时净化副本不会触发 Catalog 文件监听，更新该分组时必须显式重载。
+	if !structureChanged && preferredGroup != "" {
+		if sanitized, err := catalog.RuntimeGroupSanitized(options.RuntimeDir, preferredGroup); err == nil && sanitized {
+			structureChanged = true
+		}
 	}
 	if structureChanged || selection.ActiveGroupID != saved.ActiveGroupID {
 		err = ReloadService(ctx, options)
