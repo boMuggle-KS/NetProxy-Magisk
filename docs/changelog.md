@@ -2,6 +2,16 @@
 
 本页收录正式版本和有独立版本号的预发布；不记录每次 `nightly` 构建。
 
+## 版本 9.2.7-fix1
+
+基于官方 9.2.7 的个人修改版，增加 SIP003 插件兼容修复。
+
+### 节点与订阅
+
+- 导入 Shadowsocks 节点时把 `simple-obfs` 规范为 `obfs-local`（大小写不敏感、忽略首尾空格），`plugin_opts` 原样保留。Clash YAML 中的 `simple-obfs` 在解析前改写为 `obfs`，确保 `plugin-opts` 的 `mode`/`host` 正确转换。
+- 不支持的 SIP003 插件节点在导入时跳过并写入 `node.plugin_unsupported` 诊断，其余合法节点继续导入。
+- 旧 Provider 中残留的别名或不支持插件会在启动和校验时生成净化副本，不改写 Catalog；全部节点被跳过的分组不进入运行时。相关订阅更新会显式重载核心，运行时核对以净化后的节点集合为准。
+
 ## 版本 9.2.7
 
 ### 元旦限定
