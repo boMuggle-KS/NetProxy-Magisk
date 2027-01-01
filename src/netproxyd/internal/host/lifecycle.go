@@ -647,9 +647,10 @@ func cleanupRuntimeFiles(options Options) error {
 	}
 	err := os.Remove(paths.RuntimeConfig(options.RuntimeDir))
 	if os.IsNotExist(err) {
-		return nil
+		err = nil
 	}
-	return err
+	// 净化副本只在本次运行配置有效时存在，停止或启动失败后一并清理。
+	return errors.Join(err, catalog.CleanupRuntimeProviders(options.RuntimeDir))
 }
 
 func logService(options Options, level, event, result, format string, args ...any) {

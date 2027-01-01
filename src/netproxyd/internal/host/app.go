@@ -142,14 +142,11 @@ func prepareRuntime(ctx context.Context, options Options, offline bool) (Prepare
 	if config.RedirectEnabled() {
 		validate = validateTUNProvider
 	}
-	project := catalog.BuildRuntimeChecked
-	if offline {
-		project = catalog.InspectRuntime
-	}
-	runtime, err := project(ctx, options.CatalogRoot, validate)
+	runtime, sanitizeReport, err := catalog.BuildRuntimePrepared(ctx, options.CatalogRoot, options.RuntimeDir, validate, offline)
 	if err != nil {
 		return PrepareResult{}, err
 	}
+	logRuntimeProviderSanitization(options, sanitizeReport)
 	network, err := configuredNetwork(ctx, options)
 	if err != nil {
 		return PrepareResult{}, err
@@ -175,6 +172,26 @@ func prepareRuntime(ctx context.Context, options Options, offline bool) (Prepare
 		logService(options, "WARN", "inbound.package", "skipped", "分应用代理跳过未安装应用: %s", ref.String())
 	}
 	return PrepareResult{RuntimeResult: runtime, Config: configPath, Backend: config.Backend, Network: &network}, nil
+}
+
+// logRuntimeProviderSanitization 把运行时 Provider 净化结果写入服务日志。
+func logRuntimeProviderSanitization(options Options, report catalog.RuntimeSanitizeReport) {
+	for _, group := range report.Groups {
+		if len(group.Normalized) > 0 {
+			logService(options, "INFO", "catalog.runtime", "normalized",
+				"分组 %s 有 %d 个节点被规范了 SIP003 插件名: %s",
+				group.Name, len(group.Normalized), strings.Join(group.Normalized, ", "))
+		}
+		if len(group.Dropped) > 0 {
+			tags := make([]string, 0, len(group.Dropped))
+			for _, diagnostic := range group.Dropped {
+				tags = append(tags, diagnostic.Source)
+			}
+			logService(options, "WARN", "catalog.runtime", "skipped",
+				"分组 %s 有 %d 个节点使用了 sing-box 不支持的 SIP003 插件，已在运行时跳过: %s",
+				group.Name, len(group.Dropped), strings.Join(tags, ", "))
+		}
+	}
 }
 
 func Check(ctx context.Context, options Options) (PrepareResult, error) {
@@ -247,7 +264,7 @@ func SyncCatalog(ctx context.Context, options Options, groupID string, structure
 	if !service.ProcessRunning(options.SingBoxPath) {
 		return subscription.RuntimeSyncNotRunning, false, nil
 	}
-	if !structureChanged && runtimeHasProvider(local, options, groupID) {
+	if !structureChanged && runtimeHasProvider(local, options, groupID) && !runtimeProviderSanitized(local, options, groupID) {
 		return subscription.RuntimeSyncApplied, true, nil
 	}
 	transaction, err := beginConfigApply(options, "")

@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 	"time"
 	"uuid"
@@ -223,7 +222,8 @@ func NewGroupID(ctx context.Context, root string) (string, error) {
 }
 
 func BuildRuntime(ctx context.Context, root string) (RuntimeResult, error) {
-	return BuildRuntimeChecked(ctx, root, nil)
+	result, _, err := projectRuntime(ctx, root, nil, false, "")
+	return result, err
 }
 
 // BuildRuntimeChecked 在同一份 Catalog 快照上校验并投影，解码和业务校验不占用根锁。
@@ -231,49 +231,95 @@ func BuildRuntimeChecked(ctx context.Context, root string, validate func(provide
 	if root == "" {
 		return RuntimeResult{}, errors.New("Catalog 根目录不能为空")
 	}
-	return projectRuntime(ctx, root, validate, false)
+	result, _, err := projectRuntime(ctx, root, validate, false, "")
+	return result, err
 }
 
 func InspectRuntime(ctx context.Context, root string, validate func(provider.Document) error) (RuntimeResult, error) {
-	return projectRuntime(ctx, root, validate, true)
+	result, _, err := projectRuntime(ctx, root, validate, true, "")
+	return result, err
 }
 
-func projectRuntime(ctx context.Context, root string, validate func(provider.Document) error, offline bool) (RuntimeResult, error) {
-	groups, contents, err := runtimeSnapshot(ctx, root, validate != nil, offline)
+// BuildRuntimePrepared 生成宿主启动或校验所需的 Provider 投影。
+// runtimeDir 非空时，含 SIP003 插件别名或不支持插件的分组会在该目录写入净化副本并改用副本，
+// Catalog 本身保持不变；返回的净化报告供宿主记录日志。全部节点被跳过的分组不进入运行时。
+func BuildRuntimePrepared(ctx context.Context, root, runtimeDir string, validate func(provider.Document) error, offline bool) (RuntimeResult, RuntimeSanitizeReport, error) {
+	if root == "" {
+		return RuntimeResult{}, RuntimeSanitizeReport{}, errors.New("Catalog 根目录不能为空")
+	}
+	if strings.TrimSpace(runtimeDir) == "" {
+		return RuntimeResult{}, RuntimeSanitizeReport{}, errors.New("运行时目录不能为空")
+	}
+	return projectRuntime(ctx, root, validate, offline, runtimeDir)
+}
+
+func projectRuntime(ctx context.Context, root string, validate func(provider.Document) error, offline bool, runtimeDir string) (RuntimeResult, RuntimeSanitizeReport, error) {
+	withContent := validate != nil || runtimeDir != ""
+	groups, contents, err := runtimeSnapshot(ctx, root, withContent, offline)
 	if err != nil {
-		return RuntimeResult{}, err
+		return RuntimeResult{}, RuntimeSanitizeReport{}, err
 	}
-	for i, content := range contents {
+	report := RuntimeSanitizeReport{Groups: []RuntimeSanitizedGroup{}}
+	kept := make([]*loadedGroup, 0, len(groups))
+	for i, group := range groups {
 		if err := ctx.Err(); err != nil {
-			return RuntimeResult{}, err
+			return RuntimeResult{}, RuntimeSanitizeReport{}, err
 		}
-		document, err := provider.ParseAllowEmpty(ctx, content)
-		contents[i] = nil
-		if err != nil {
-			return RuntimeResult{}, err
+		if withContent {
+			document, err := provider.ParseAllowEmpty(ctx, contents[i])
+			contents[i] = nil
+			if err != nil {
+				return RuntimeResult{}, RuntimeSanitizeReport{}, err
+			}
+			if runtimeDir != "" && group.Metadata.NodeCount > 0 {
+				sanitized, sanitizeReport := provider.SanitizeSIP003(document)
+				if len(sanitizeReport.Normalized) > 0 || len(sanitizeReport.Dropped) > 0 {
+					report.Groups = append(report.Groups, RuntimeSanitizedGroup{
+						ID: group.ID, Name: group.Metadata.Name,
+						Normalized: sanitizeReport.Normalized, Dropped: sanitizeReport.Dropped,
+					})
+					nodeCount := len(sanitized.Outbounds) + len(sanitized.Endpoints)
+					if nodeCount == 0 {
+						continue
+					}
+					copyPath, err := writeRuntimeProviderCopy(ctx, runtimeDir, group.ID, sanitized)
+					if err != nil {
+						return RuntimeResult{}, RuntimeSanitizeReport{}, fmt.Errorf("写入分组 %s 运行时 Provider: %w", group.Metadata.Name, err)
+					}
+					group = &loadedGroup{ID: group.ID, Metadata: group.Metadata, ProviderPath: copyPath}
+					group.Metadata.NodeCount = nodeCount
+					document = sanitized
+				}
+			}
+			if validate != nil {
+				if err := validate(document); err != nil {
+					return RuntimeResult{}, RuntimeSanitizeReport{}, err
+				}
+			}
 		}
-		if err := validate(document); err != nil {
-			return RuntimeResult{}, err
+		if group.Metadata.NodeCount <= 0 {
+			continue
 		}
+		kept = append(kept, group)
 	}
-	result := RuntimeResult{GroupCount: len(groups)}
-	names := make(map[string]bool, len(groups))
-	for _, group := range groups {
+	result := RuntimeResult{GroupCount: len(kept)}
+	names := make(map[string]bool, len(kept))
+	for _, group := range kept {
 		name := group.Metadata.Name
 		if !ValidProviderName(name) || names[name] {
-			return RuntimeResult{}, fmt.Errorf("资源 Provider 名称 %q 无效或重复，请修改资源名称", name)
+			return RuntimeResult{}, RuntimeSanitizeReport{}, fmt.Errorf("资源 Provider 名称 %q 无效或重复，请修改资源名称", name)
 		}
 		names[name] = true
 		result.NodeCount += group.Metadata.NodeCount
 	}
-	content, err := SJSON.MarshalContext(provider.RuntimeContext(ctx), runtimeProviders(groups))
+	content, err := SJSON.MarshalContext(provider.RuntimeContext(ctx), runtimeProviders(kept))
 	if err != nil {
-		return RuntimeResult{}, err
+		return RuntimeResult{}, RuntimeSanitizeReport{}, err
 	}
 	if err := json.Unmarshal(content, &result.Providers); err != nil {
-		return RuntimeResult{}, err
+		return RuntimeResult{}, RuntimeSanitizeReport{}, err
 	}
-	return result, nil
+	return result, report, nil
 }
 
 func runtimeSnapshot(ctx context.Context, root string, withContent, offline bool) ([]*loadedGroup, [][]byte, error) {
@@ -309,8 +355,7 @@ func runtimeSnapshot(ctx context.Context, root string, withContent, offline bool
 			return nil, nil, err
 		}
 	}
-	// 空分组也要通过校验，但不能加入运行时。
-	return slices.DeleteFunc(groups, func(group *loadedGroup) bool { return group.Metadata.NodeCount <= 0 }), contents, nil
+	return groups, contents, nil
 }
 
 // HasOtherProviderLocked reports whether a nonempty resource besides id exists.

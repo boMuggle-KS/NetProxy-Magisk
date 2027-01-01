@@ -140,27 +140,59 @@ func validateConfiguredCatalogProviders(config map[string]jsontext.Value, provid
 	return nil
 }
 
-func runtimeHasProvider(ctx context.Context, options Options, groupID string) bool {
+type runtimeProviderEntry struct {
+	Tag  string `json:"tag"`
+	Path string `json:"path"`
+}
+
+func runtimeProvidersFromConfig(options Options) ([]runtimeProviderEntry, bool) {
 	content, err := os.ReadFile(paths.RuntimeConfig(options.RuntimeDir))
 	if err != nil {
-		return false
+		return nil, false
 	}
 	var config struct {
-		Providers []struct {
-			Tag string `json:"tag"`
-		} `json:"providers"`
+		Providers []runtimeProviderEntry `json:"providers"`
 	}
 	if json.Unmarshal(content, &config) != nil {
+		return nil, false
+	}
+	return config.Providers, true
+}
+
+func runtimeHasProvider(ctx context.Context, options Options, groupID string) bool {
+	providers, loaded := runtimeProvidersFromConfig(options)
+	if !loaded {
 		return false
 	}
 	tag, err := catalog.RuntimeTag(ctx, options.CatalogRoot, groupID)
 	if err != nil {
 		return false
 	}
-	for _, item := range config.Providers {
+	for _, item := range providers {
 		if item.Tag == tag {
 			return true
 		}
+	}
+	return false
+}
+
+// runtimeProviderSanitized 判断当前运行配置中的分组 Provider 是否指向运行时净化副本。
+// 净化副本不会触发核心对 Catalog 的监听，更新该分组时必须显式重载核心。
+func runtimeProviderSanitized(ctx context.Context, options Options, groupID string) bool {
+	providers, loaded := runtimeProvidersFromConfig(options)
+	if !loaded {
+		return false
+	}
+	tag, err := catalog.RuntimeTag(ctx, options.CatalogRoot, groupID)
+	if err != nil {
+		return false
+	}
+	catalogPath := filepath.Clean(filepath.Join(options.CatalogRoot, groupID, "provider.json"))
+	for _, item := range providers {
+		if item.Tag != tag {
+			continue
+		}
+		return item.Path != "" && filepath.Clean(item.Path) != catalogPath
 	}
 	return false
 }

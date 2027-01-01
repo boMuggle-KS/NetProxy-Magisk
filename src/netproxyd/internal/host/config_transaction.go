@@ -387,6 +387,9 @@ func restoreConfigApply(ctx context.Context, options Options, transaction *confi
 		if err := os.Remove(paths.RuntimeConfig(options.RuntimeDir)); err != nil && !os.IsNotExist(err) {
 			return err
 		}
+		if err := catalog.CleanupRuntimeProviders(options.RuntimeDir); err != nil {
+			return err
+		}
 	} else if affectedRuntime && journal.WasRunning {
 		if err := restoreRuntime(ctx, options, journal); err != nil {
 			if errors.Is(err, ErrForcedTermination) {

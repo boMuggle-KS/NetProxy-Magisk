@@ -155,10 +155,7 @@ func verifyRuntimeState(ctx context.Context, options Options, groupID string) er
 	if err != nil {
 		return fmt.Errorf("读取已持久化 Provider 失败: %w", err)
 	}
-	expected := provider.Tags(document)
-	if len(expected) == 0 {
-		return fmt.Errorf("运行时 Provider %s 没有可验证节点", runtimeTag)
-	}
+	expected := expectedRuntimeProviderTags(document)
 	client, err := options.ServiceAPI.Client()
 	if err != nil {
 		return err
@@ -184,6 +181,14 @@ func verifyRuntimeState(ctx context.Context, options Options, groupID string) er
 		case <-timer.C:
 		}
 	}
+}
+
+// expectedRuntimeProviderTags 返回核心实际会加载的节点集合。
+// 运行时投影会跳过不支持的 SIP003 插件节点；全部节点被跳过时返回空集合，
+// 后续核对仍会确认核心里没有该分组的残留节点。
+func expectedRuntimeProviderTags(document provider.Document) map[string]bool {
+	document, _ = provider.SanitizeSIP003(document)
+	return provider.Tags(document)
 }
 
 func runtimeProviderMatches(outbounds []serviceapi.GroupItem, runtimeTag string, expected map[string]bool) bool {

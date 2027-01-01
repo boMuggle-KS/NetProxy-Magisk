@@ -53,6 +53,7 @@ func Content(ctx context.Context, content string, allowInsecure bool) (provider.
 }
 
 func parseClash(ctx context.Context, content string, allowInsecure bool) (provider.ParseResult, error) {
+	content = normalizeClashSIP003Aliases(content)
 	var config providerparser.ClashConfig
 	if err := yaml.Unmarshal([]byte(content), &config); err != nil {
 		diagnostic := provider.Diagnostic{Code: "clash.invalid", Message: err.Error()}
@@ -110,6 +111,8 @@ func finish(document provider.Document, diagnostics []provider.Diagnostic, allow
 	if allowInsecure {
 		applyAllowInsecure(&document)
 	}
+	document, report := provider.SanitizeSIP003(document)
+	diagnostics = append(diagnostics, report.Dropped...)
 	if len(document.Outbounds)+len(document.Endpoints) == 0 {
 		if len(diagnostics) == 0 {
 			diagnostics = append(diagnostics, provider.Diagnostic{Code: "input.no_nodes", Message: "no supported nodes found"})

@@ -38,7 +38,7 @@ Android action.sh → bin/netproxyd → 启动宿主及核心，或仅切换核�
 | 入站与应用策略 | `Home/config/singbox/inbound.json` | backend、root_policy、app 与 eBPF/TUN 原生对象；只生成当前所选入站 |
 | 节点与订阅 | `Home/data/catalog/<group-id>/` | `meta.json` + `provider.json` |
 | sing-box 静态配置 | `Home/config/singbox/config.json` | 单一主配置，支持整份或按顶层字段编辑 |
-| sing-box 运行时配置 | `Home/runtime/` | config.json；可重建，不由客户端编辑或安装保留 |
+| sing-box 运行时配置 | `Home/runtime/` | config.json 与按需生成的 Provider 净化副本；可重建，不由客户端编辑或安装保留 |
 | 配置恢复 | `Home/data/transactions/config/` | journal 和回滚快照；恢复完成前禁止保留式升级，不能按缓存清理 |
 | 内核状态 | `Home/data/singbox/cache.db` | sing-box 管理，保留配置升级时保留，不属于可清理缓存 |
 | 流量统计 | `Home/data/usage.db` | 仅保存 netproxyd 按小时聚合的统计数据，保留当月及之前两个月，不保存请求列表 |
@@ -112,6 +112,8 @@ data/catalog/
 - Provider 修改必须保持完整校验、稳定 tag、`0600` 权限和原子替换。错误必须返回结构化 diagnostics，不允许空输出加成功退出码。
 - 新增协议或修复解析缺陷时补充不含真实凭据的 fixture/golden 测试。
 - 运行时只为非空资源投影 Local Provider。内容更新由核心监听，结构变化执行有事务保护的重载。仍被显式引用的资源与节点不允许删除。
+- 节点与订阅导入会把 SIP003 插件名规范为 sing-box 内置名（`simple-obfs` → `obfs-local`）；不支持的插件节点在导入时跳过并写 `node.plugin_unsupported` 诊断，不写回订阅原始内容。Clash YAML 的 `simple-obfs` 必须在 Clash 解析前改写为 `obfs`，否则会丢失 `plugin-opts` 的 `mode`/`host`。
+- 启动和离线校验装配运行时 Provider 时，旧 Provider 中仍含别名或不支持插件不改写 Catalog，而是把净化副本写入 `runtime/providers/` 并在 `runtime/config.json` 引用副本；全部节点被跳过的分组不进入运行时。这类分组的订阅更新必须显式重载核心，订阅运行时核对以净化后的节点集合为准。
 
 ## 选择状态
 

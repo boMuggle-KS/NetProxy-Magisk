@@ -2,6 +2,7 @@ package convert_test
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -128,5 +129,196 @@ func TestAllowInsecureIsExplicit(t *testing.T) {
 	}
 	if !insecureOptions.TLS.Insecure {
 		t.Fatal("allow-insecure did not update TLS options")
+	}
+}
+
+func TestClashSimpleObfsPluginKeepsOptions(t *testing.T) {
+	for _, plugin := range []string{"simple-obfs", "Simple-Obfs", "simple-obfs ", "obfs-local"} {
+		t.Run(plugin, func(t *testing.T) {
+			content := `proxies:
+  - name: NODE
+    type: ss
+    server: example.invalid
+    port: 8388
+    cipher: aes-256-gcm
+    password: test
+    plugin: "` + plugin + `"
+    plugin-opts:
+      mode: tls
+      host: example.invalid
+`
+			result, err := convert.Content(context.Background(), content, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(result.Document.Outbounds) != 1 {
+				t.Fatalf("expected one outbound, got %d", len(result.Document.Outbounds))
+			}
+			options := result.Document.Outbounds[0].Options.(*option.ShadowsocksOutboundOptions)
+			if options.Plugin != "obfs-local" {
+				t.Fatalf("unexpected plugin: %q", options.Plugin)
+			}
+			pluginOptions := strings.Split(options.PluginOptions, ";")
+			for _, expected := range []string{"obfs=tls", "obfs-host=example.invalid"} {
+				found := false
+				for _, item := range pluginOptions {
+					if item == expected {
+						found = true
+						break
+					}
+				}
+				if !found {
+					t.Fatalf("plugin_opts %q missing %q", options.PluginOptions, expected)
+				}
+			}
+		})
+	}
+}
+
+func TestClashV2RayPluginNameAndOptions(t *testing.T) {
+	content := `proxies:
+  - name: v2ray
+    type: ss
+    server: example.invalid
+    port: 8388
+    cipher: aes-256-gcm
+    password: test
+    plugin: " V2RAY-PLUGIN "
+    plugin-opts:
+      mode: websocket
+      host: example.invalid
+      path: /ws
+`
+	result, err := convert.Content(context.Background(), content, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Document.Outbounds) != 1 {
+		t.Fatalf("expected one outbound, got %d", len(result.Document.Outbounds))
+	}
+	options := result.Document.Outbounds[0].Options.(*option.ShadowsocksOutboundOptions)
+	if options.Plugin != "v2ray-plugin" {
+		t.Fatalf("unexpected plugin: %q", options.Plugin)
+	}
+	for _, expected := range []string{"mode=websocket", "host=example.invalid", "path=/ws"} {
+		if !strings.Contains(options.PluginOptions, expected) {
+			t.Fatalf("plugin_opts %q missing %q", options.PluginOptions, expected)
+		}
+	}
+}
+
+func TestRawSimpleObfsPluginKeepsOptions(t *testing.T) {
+	link := "ss://YWVzLTI1Ni1nY206cGFzcw@example.invalid:8388?plugin=simple-obfs%3Bobfs%3Dhttp%3Bobfs-host%3Dexample.invalid#alias"
+	result, err := convert.Content(context.Background(), link, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	options := result.Document.Outbounds[0].Options.(*option.ShadowsocksOutboundOptions)
+	if options.Plugin != "obfs-local" {
+		t.Fatalf("unexpected plugin: %q", options.Plugin)
+	}
+	if options.PluginOptions != "obfs=http;obfs-host=example.invalid" {
+		t.Fatalf("unexpected plugin_opts: %q", options.PluginOptions)
+	}
+}
+
+func TestMixedRawContentSkipsUnsupportedPlugin(t *testing.T) {
+	content := strings.Join([]string{
+		"ss://YWVzLTI1Ni1nY206cGFzcw@example.invalid:8388?plugin=simple-obfs%3Bobfs%3Dhttp#alias",
+		"ss://YWVzLTI1Ni1nY206cGFzcw@example.invalid:8389?plugin=not-a-plugin#bad",
+		"socks://example.net:1080#good",
+	}, "\n")
+	result, err := convert.Content(context.Background(), content, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Document.Outbounds) != 2 {
+		t.Fatalf("expected two outbounds, got %d", len(result.Document.Outbounds))
+	}
+	if result.Document.Outbounds[0].Tag != "alias" || result.Document.Outbounds[1].Tag != "good" {
+		t.Fatalf("unexpected tags: %q, %q", result.Document.Outbounds[0].Tag, result.Document.Outbounds[1].Tag)
+	}
+	aliasOptions := result.Document.Outbounds[0].Options.(*option.ShadowsocksOutboundOptions)
+	if aliasOptions.Plugin != "obfs-local" {
+		t.Fatalf("unexpected alias plugin: %q", aliasOptions.Plugin)
+	}
+	if len(result.Diagnostics) != 1 || result.Diagnostics[0].Code != "node.plugin_unsupported" ||
+		result.Diagnostics[0].Source != "bad" || !strings.Contains(result.Diagnostics[0].Message, "not-a-plugin") {
+		t.Fatalf("unexpected diagnostics: %#v", result.Diagnostics)
+	}
+}
+
+func TestOnlyUnsupportedPluginReturnsError(t *testing.T) {
+	link := "ss://YWVzLTI1Ni1nY206cGFzcw@example.invalid:8388?plugin=not-a-plugin#bad"
+	result, err := convert.Content(context.Background(), link, false)
+	if err == nil {
+		t.Fatal("expected unsupported plugin error")
+	}
+	found := false
+	for _, diagnostic := range result.Diagnostics {
+		if diagnostic.Code == "node.plugin_unsupported" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("unexpected diagnostics: %#v", result.Diagnostics)
+	}
+}
+
+func TestBoxJSONSimpleObfsPluginNormalized(t *testing.T) {
+	content := `{"outbounds":[{"type":"shadowsocks","tag":"box","server":"example.invalid","server_port":8388,"method":"aes-256-gcm","password":"test","plugin":"simple-obfs","plugin_opts":"obfs=http;obfs-host=example.invalid"}]}`
+	result, err := convert.Content(context.Background(), content, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	options := result.Document.Outbounds[0].Options.(*option.ShadowsocksOutboundOptions)
+	if options.Plugin != "obfs-local" {
+		t.Fatalf("unexpected plugin: %q", options.Plugin)
+	}
+	if options.PluginOptions != "obfs=http;obfs-host=example.invalid" {
+		t.Fatalf("unexpected plugin_opts: %q", options.PluginOptions)
+	}
+}
+
+func TestClashUnknownPluginDroppedAndSiblingsKept(t *testing.T) {
+	content := `proxies:
+  - name: alias
+    type: ss
+    server: example.invalid
+    port: 8388
+    cipher: aes-256-gcm
+    password: test
+    plugin: simple-obfs
+    plugin-opts: {mode: tls, host: example.invalid}
+  - name: bad
+    type: ss
+    server: example.invalid
+    port: 8389
+    cipher: aes-256-gcm
+    password: test
+    plugin: not-a-plugin
+  - name: good
+    type: socks5
+    server: example.net
+    port: 1080
+`
+	result, err := convert.Content(context.Background(), content, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Document.Outbounds) != 2 {
+		t.Fatalf("expected two outbounds, got %d", len(result.Document.Outbounds))
+	}
+	if result.Document.Outbounds[0].Tag != "alias" || result.Document.Outbounds[1].Tag != "good" {
+		t.Fatalf("unexpected tags: %q, %q", result.Document.Outbounds[0].Tag, result.Document.Outbounds[1].Tag)
+	}
+	aliasOptions := result.Document.Outbounds[0].Options.(*option.ShadowsocksOutboundOptions)
+	if aliasOptions.Plugin != "obfs-local" {
+		t.Fatalf("unexpected alias plugin: %q", aliasOptions.Plugin)
+	}
+	if len(result.Diagnostics) != 1 || result.Diagnostics[0].Code != "node.plugin_unsupported" ||
+		result.Diagnostics[0].Source != "bad" || !strings.Contains(result.Diagnostics[0].Message, "not-a-plugin") {
+		t.Fatalf("unexpected diagnostics: %#v", result.Diagnostics)
 	}
 }
