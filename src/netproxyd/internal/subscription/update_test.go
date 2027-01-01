@@ -2,6 +2,7 @@ package subscription
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -19,6 +21,290 @@ import (
 	"github.com/NetProxy-Project/NetProxy/src/netproxyd/internal/processlock"
 	"github.com/NetProxy-Project/NetProxy/src/netproxyd/internal/provider"
 )
+
+// 不含真实节点的 sing-box 配置模板：selector、urltest、direct 都不能作为订阅节点导入。
+const subscriptionTemplateBody = `{"outbounds":[{"type":"selector","tag":"节点选择","outbounds":["自动选择","direct"]},{"type":"urltest","tag":"自动选择","outbounds":["direct"]},{"type":"direct","tag":"direct"}]}`
+
+func TestUpdateFallsBackToClashMetaForTemplateResponse(t *testing.T) {
+	root := t.TempDir()
+	groupID := "fallback-clash"
+	groupDir := filepath.Join(root, groupID)
+	var mu sync.Mutex
+	var requests []string
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		mu.Lock()
+		requests = append(requests, request.UserAgent())
+		mu.Unlock()
+		switch request.UserAgent() {
+		case "sing-box":
+			writer.Header().Set("ETag", `"template-v1"`)
+			writer.Header().Set("Subscription-Userinfo", "upload=1; download=2; total=3; expire=1900000000")
+			_, _ = writer.Write([]byte(subscriptionTemplateBody))
+		case "ClashMeta":
+			if request.Header.Get("If-None-Match") == `"clash-v1"` {
+				writer.WriteHeader(http.StatusNotModified)
+				return
+			}
+			if request.Header.Get("If-None-Match") != "" || request.Header.Get("If-Modified-Since") != "" {
+				http.Error(writer, "回退请求不应携带默认 UA 的验证器", http.StatusBadRequest)
+				return
+			}
+			writer.Header().Set("ETag", `"clash-v1"`)
+			writer.Header().Set("Subscription-Userinfo", "upload=10; download=20; total=100; expire=1900000000")
+			writer.Header().Set("Profile-Title", "Fallback Fixture")
+			_, _ = writer.Write([]byte("proxies:\n  - {name: clash-node, type: socks5, server: 127.0.0.1, port: 1080}\n"))
+		default:
+			http.Error(writer, "unexpected user agent", http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+
+	now := time.Unix(1_700_100_000, 0)
+	metadata := catalog.NewMetadata(groupID, "Fallback", "subscription", server.URL, now)
+	metadata.UpdateViaProxy, metadata.Timeout, metadata.AutoUpdate = "never", 5, true
+	writeSubscriptionUpdateFixture(t, root, groupID, metadata, `{"outbounds":[]}`+"\n")
+
+	result, err := Update(t.Context(), UpdateOptions{Root: root, GroupID: groupID, Now: now})
+	if err != nil {
+		t.Fatalf("默认 UA 返回模板时回退失败: %v", err)
+	}
+	if result.NodeCount != 1 || result.Revision != 1 || !result.Persisted {
+		t.Fatalf("回退更新结果异常: %+v", result)
+	}
+	updated, err := catalog.LoadMetadata(t.Context(), filepath.Join(groupDir, "meta.json"), groupID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.UserAgent != "ClashMeta" || updated.ETag != `"clash-v1"` || updated.ProfileTitle != "Fallback Fixture" {
+		t.Fatalf("未持久化实际生效的兼容 UA 或回退响应元数据: %+v", updated)
+	}
+	if updated.Usage == nil || updated.Usage.Total == nil || *updated.Usage.Total != 100 {
+		t.Fatalf("回退后未保留实际订阅用量: %+v", updated.Usage)
+	}
+	content, err := os.ReadFile(filepath.Join(groupDir, "provider.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(content), "clash-node") {
+		t.Fatalf("回退后 Provider 未写入节点: %s", content)
+	}
+
+	secondResult, err := Update(t.Context(), UpdateOptions{Root: root, GroupID: groupID, Now: now.Add(time.Hour)})
+	if err != nil {
+		t.Fatalf("兼容 UA 的后续更新失败: %v", err)
+	}
+	if !secondResult.NotModified || secondResult.Revision != 1 {
+		t.Fatalf("兼容 UA 的 304 更新结果异常: %+v", secondResult)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if want := []string{"sing-box", "ClashMeta", "ClashMeta"}; fmt.Sprint(requests) != fmt.Sprint(want) {
+		t.Fatalf("请求 UA 序列异常: got %v want %v", requests, want)
+	}
+}
+
+func TestUpdateFallsBackThroughUserAgentChain(t *testing.T) {
+	root := t.TempDir()
+	groupID := "fallback-chain"
+	groupDir := filepath.Join(root, groupID)
+	var mu sync.Mutex
+	var requests []string
+	sfaBody := base64.StdEncoding.EncodeToString([]byte("socks://127.0.0.1:1080#sfa-node"))
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		mu.Lock()
+		requests = append(requests, request.UserAgent())
+		mu.Unlock()
+		switch request.UserAgent() {
+		case "ClashMeta":
+			_, _ = writer.Write([]byte(subscriptionTemplateBody))
+		case "SFA":
+			writer.Header().Set("Subscription-Userinfo", "upload=30; download=40; total=200; expire=1900000000")
+			_, _ = writer.Write([]byte(sfaBody))
+		default:
+			_, _ = writer.Write([]byte(subscriptionTemplateBody))
+		}
+	}))
+	defer server.Close()
+
+	now := time.Unix(1_700_110_000, 0)
+	metadata := catalog.NewMetadata(groupID, "Fallback Chain", "subscription", server.URL, now)
+	metadata.UpdateViaProxy, metadata.Timeout = "never", 5
+	writeSubscriptionUpdateFixture(t, root, groupID, metadata, `{"outbounds":[]}`+"\n")
+
+	result, err := Update(t.Context(), UpdateOptions{Root: root, GroupID: groupID, Now: now})
+	if err != nil {
+		t.Fatalf("兼容 UA 链回退失败: %v", err)
+	}
+	if result.NodeCount != 1 {
+		t.Fatalf("回退链结果异常: %+v", result)
+	}
+	updated, err := catalog.LoadMetadata(t.Context(), filepath.Join(groupDir, "meta.json"), groupID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.UserAgent != "SFA" {
+		t.Fatalf("未记录链上实际生效的 UA: %q", updated.UserAgent)
+	}
+	if updated.Usage == nil || updated.Usage.Total == nil || *updated.Usage.Total != 200 {
+		t.Fatalf("回退链未保存用量: %+v", updated.Usage)
+	}
+	content, err := os.ReadFile(filepath.Join(groupDir, "provider.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(content), "sfa-node") {
+		t.Fatalf("回退链 Provider 未写入节点: %s", content)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if want := []string{"sing-box", "ClashMeta", "SFA"}; fmt.Sprint(requests) != fmt.Sprint(want) {
+		t.Fatalf("请求 UA 序列异常: got %v want %v", requests, want)
+	}
+}
+
+func TestUpdateKeepsStateWhenAllUserAgentFallbacksFail(t *testing.T) {
+	root := t.TempDir()
+	groupID := "fallback-preserve"
+	groupDir := filepath.Join(root, groupID)
+	var mu sync.Mutex
+	var requests []string
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		mu.Lock()
+		requests = append(requests, request.UserAgent())
+		mu.Unlock()
+		switch request.UserAgent() {
+		case "sing-box":
+			writer.Header().Set("ETag", `"template-v1"`)
+			_, _ = writer.Write([]byte(subscriptionTemplateBody))
+		case "ClashMeta":
+			writer.Header().Set("ETag", `"clash-template-v1"`)
+			_, _ = writer.Write([]byte(subscriptionTemplateBody))
+		default:
+			_, _ = writer.Write([]byte("not a subscription"))
+		}
+	}))
+	defer server.Close()
+
+	lastSuccess := "2023-11-15T00:00:00Z"
+	oldProvider := `{"outbounds":[{"type":"socks","tag":"old-node","server":"127.0.0.1","server_port":1080}]}` + "\n"
+	now := time.Unix(1_700_120_000, 0)
+	metadata := catalog.NewMetadata(groupID, "Preserve", "subscription", server.URL, now)
+	metadata.UpdateViaProxy, metadata.Timeout = "never", 5
+	metadata.NodeCount, metadata.Revision, metadata.LastSuccessAt = 1, 1, lastSuccess
+	metadata.ETag, metadata.LastModified = `"old"`, "Tue, 07 Oct 2025 00:00:00 GMT"
+	writeSubscriptionUpdateFixture(t, root, groupID, metadata, oldProvider)
+
+	_, err := Update(t.Context(), UpdateOptions{Root: root, GroupID: groupID, Now: now})
+	if err == nil {
+		t.Fatal("所有 UA 都没有节点时不应更新成功")
+	}
+	var subscriptionErr *Error
+	if !errors.As(err, &subscriptionErr) || subscriptionErr.Code != "subscription.convert_failed" {
+		t.Fatalf("全部回退失败返回了错误码: %v", err)
+	}
+	after, err := catalog.LoadMetadata(t.Context(), filepath.Join(groupDir, "meta.json"), groupID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.UserAgent != "" {
+		t.Fatalf("回退失败后不应持久化任何候选 UA: %q", after.UserAgent)
+	}
+	if after.ETag != metadata.ETag || after.LastModified != metadata.LastModified {
+		t.Fatalf("回退失败替换了有效 Provider 的 HTTP 验证器: %+v", after)
+	}
+	if after.NodeCount != 1 || after.Revision != 1 || after.LastSuccessAt != lastSuccess || after.LastError != "订阅节点转换失败" {
+		t.Fatalf("回退失败改变了旧订阅状态: %+v", after)
+	}
+	content, err := os.ReadFile(filepath.Join(groupDir, "provider.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(content) != oldProvider {
+		t.Fatalf("回退失败替换了旧 Provider: %s", content)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if want := []string{"sing-box", "ClashMeta", "SFA"}; fmt.Sprint(requests) != fmt.Sprint(want) {
+		t.Fatalf("请求 UA 序列异常: got %v want %v", requests, want)
+	}
+}
+
+func TestUpdateDoesNotFallbackWhenUserAgentIsExplicit(t *testing.T) {
+	root := t.TempDir()
+	groupID := "fallback-explicit"
+	var mu sync.Mutex
+	var requests []string
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		mu.Lock()
+		requests = append(requests, request.UserAgent())
+		mu.Unlock()
+		_, _ = writer.Write([]byte(subscriptionTemplateBody))
+	}))
+	defer server.Close()
+
+	now := time.Unix(1_700_130_000, 0)
+	metadata := catalog.NewMetadata(groupID, "Explicit UA", "subscription", server.URL, now)
+	metadata.UpdateViaProxy, metadata.Timeout, metadata.UserAgent = "never", 5, "CustomClient"
+	writeSubscriptionUpdateFixture(t, root, groupID, metadata, `{"outbounds":[]}`+"\n")
+
+	if _, err := Update(t.Context(), UpdateOptions{Root: root, GroupID: groupID, Now: now}); err == nil {
+		t.Fatal("显式 UA 返回模板时不应自动改用其他 UA 并成功")
+	}
+	after, err := catalog.LoadMetadata(t.Context(), filepath.Join(root, groupID, "meta.json"), groupID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.UserAgent != "CustomClient" {
+		t.Fatalf("显式 UA 被修改: %q", after.UserAgent)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if want := []string{"CustomClient"}; fmt.Sprint(requests) != fmt.Sprint(want) {
+		t.Fatalf("显式 UA 不应触发回退请求: got %v want %v", requests, want)
+	}
+}
+
+func TestUpdateDoesNotFallbackForInvalidResponse(t *testing.T) {
+	root := t.TempDir()
+	groupID := "fallback-invalid"
+	var mu sync.Mutex
+	var requests []string
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		mu.Lock()
+		requests = append(requests, request.UserAgent())
+		mu.Unlock()
+		_, _ = writer.Write([]byte("invalid subscription"))
+	}))
+	defer server.Close()
+
+	now := time.Unix(1_700_140_000, 0)
+	metadata := catalog.NewMetadata(groupID, "Invalid Response", "subscription", server.URL, now)
+	metadata.UpdateViaProxy, metadata.Timeout = "never", 5
+	writeSubscriptionUpdateFixture(t, root, groupID, metadata, `{"outbounds":[]}`+"\n")
+
+	if _, err := Update(t.Context(), UpdateOptions{Root: root, GroupID: groupID, Now: now}); err == nil {
+		t.Fatal("普通无效文本不应自动回退并更新成功")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if want := []string{"sing-box"}; fmt.Sprint(requests) != fmt.Sprint(want) {
+		t.Fatalf("普通无效文本不应触发回退请求: got %v want %v", requests, want)
+	}
+}
+
+func writeSubscriptionUpdateFixture(t *testing.T, root, groupID string, metadata catalog.Metadata, providerContent string) {
+	t.Helper()
+	groupDir := filepath.Join(root, groupID)
+	if err := os.MkdirAll(groupDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := catalog.SaveMetadataAtomic(t.Context(), filepath.Join(groupDir, "meta.json"), metadata); err != nil {
+		t.Fatal(err)
+	}
+	if err := provider.WriteAtomic(filepath.Join(groupDir, "provider.json"), []byte(providerContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestUpdateAndNotModified(t *testing.T) {
 	root := t.TempDir()

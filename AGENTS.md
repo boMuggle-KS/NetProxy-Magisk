@@ -92,7 +92,7 @@ Android Root、开机启动、模块命令、快捷设置磁贴、eBPF、热点�
 - 默认代理组未选择节点时必须阻断，不能让用户误以为流量正在代理。
 - CI 与 Release 管理器 APK 使用同一固定签名；轮换密钥或改回临时签名会导致后续 APK 无法覆盖已安装版本。应用不按安装来源或签名证书限制使用，也不显示来源警告。
 - 订阅自定义请求头走 `--headers-file` 而非命令行参数——命令行对全系统可见（`/proc/<pid>/cmdline`），会泄露鉴权 token。
-- 订阅请求的默认 User-Agent 是 `sing-box`——多数机场按 UA 白名单返回 `Subscription-Userinfo`，改成自定义 UA 会拿到 200 但没有流量信息。
+- 订阅请求的默认 User-Agent 是 `sing-box`——多数机场按 UA 白名单返回 `Subscription-Userinfo`，改成自定义 UA 会拿到 200 但没有流量信息；仅当用户未显式设置 UA 且默认响应是无法转换出节点的 sing-box `outbounds` 模板时，才依次回退 `ClashMeta`、`SFA`，成功后把实际 UA 写回订阅元数据，普通无效响应不得触发回退。
 
 ## 版本与发布
 

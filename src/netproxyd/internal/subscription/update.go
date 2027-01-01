@@ -2,6 +2,7 @@ package subscription
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -22,6 +23,11 @@ const (
 	minimumInterval = 15 * time.Minute
 	cancelPoll      = 100 * time.Millisecond
 )
+
+// 部分机场按 User-Agent 返回不同格式：默认 UA 可能拿到不含节点的配置模板，
+// 而 ClashMeta 等客户端标识会返回带节点的 Clash YAML 或链接订阅。
+// 仅在用户未显式设置 UA 且默认响应转换失败时回退，避免改变正常订阅的请求行为。
+var userAgentFallbacks = []string{"ClashMeta", "SFA"}
 
 // UpdateOptions 定义一次订阅更新的运行上下文。
 type UpdateOptions struct {
@@ -194,6 +200,7 @@ func Update(ctx context.Context, options UpdateOptions) (Result, error) {
 		}
 		return updateFailure(ctx, options, metadata, groupDir, response, "subscription.convert_failed", "订阅下载失败", fetchErr)
 	}
+	baseMetadata := metadata
 	metadata = applyResponseMetadata(metadata, response.Metadata)
 
 	if response.Metadata.NotModified {
@@ -205,6 +212,43 @@ func Update(ctx context.Context, options UpdateOptions) (Result, error) {
 		return updateFailure(ctx, options, metadata, groupDir, response, "subscription.progress_write_failed", "订阅状态写入失败", err)
 	}
 	parsed, parseErr := convert.Content(ctx, string(response.Body), metadata.AllowInsecure)
+	if parseErr != nil && strings.TrimSpace(baseMetadata.UserAgent) == "" && looksLikeBoxConfigTemplate(response.Body) && !cancelled(ctx, options.ProgressDir, options.GroupID) {
+		for _, userAgent := range userAgentFallbacks {
+			message := "默认 User-Agent 未返回节点，正在使用 " + userAgent + " 重试"
+			if err := writeProgress(options.ProgressDir, options.GroupID, "download", message); err != nil {
+				return updateFailure(ctx, options, metadata, groupDir, response, "subscription.progress_write_failed", "订阅状态写入失败", err)
+			}
+			fallbackMetadata := baseMetadata
+			fallbackMetadata.UserAgent = userAgent
+			fallbackMetadata.ETag = ""
+			fallbackMetadata.LastModified = ""
+			fallbackResponse, fallbackUsedProxy, fallbackFetchErr := fetchSubscription(ctx, fallbackMetadata, options)
+			if fallbackFetchErr != nil {
+				if errors.Is(fallbackFetchErr, context.Canceled) || cancelled(ctx, options.ProgressDir, options.GroupID) {
+					return updateFailure(ctx, options, metadata, groupDir, fallbackResponse, "subscription.canceled", "订阅更新已取消", fallbackFetchErr)
+				}
+				if _, ok := errors.AsType[*fetch.RedirectError](fallbackFetchErr); ok {
+					return updateFailure(ctx, options, metadata, groupDir, fallbackResponse, "subscription.redirect_rejected", "订阅重定向被拒绝", fallbackFetchErr)
+				}
+				if progressErr, ok := errors.AsType[*progressWriteError](fallbackFetchErr); ok {
+					return updateFailure(ctx, options, metadata, groupDir, fallbackResponse, "subscription.progress_write_failed", "订阅状态写入失败", progressErr)
+				}
+				continue
+			}
+			if cancelled(ctx, options.ProgressDir, options.GroupID) {
+				return updateFailure(ctx, options, metadata, groupDir, fallbackResponse, "subscription.canceled", "订阅更新已取消", errors.New("subscription update cancelled"))
+			}
+			fallbackParsed, fallbackParseErr := convert.Content(ctx, string(fallbackResponse.Body), fallbackMetadata.AllowInsecure)
+			if fallbackParseErr != nil {
+				continue
+			}
+			response, usedProxy = fallbackResponse, fallbackUsedProxy
+			parsed, parseErr = fallbackParsed, nil
+			metadata = applyResponseMetadata(baseMetadata, response.Metadata)
+			metadata.UserAgent = userAgent
+			break
+		}
+	}
 	metadata.LastDiagnostics = append(response.Metadata.Diagnostics, parsed.Diagnostics...)
 	if parseErr != nil {
 		if cancelled(ctx, options.ProgressDir, options.GroupID) {
@@ -554,3 +598,12 @@ func scheduleMetadata(metadata *catalog.Metadata, now time.Time) {
 }
 
 func formatTime(value time.Time) string { return value.UTC().Format(time.RFC3339) }
+
+// looksLikeBoxConfigTemplate 识别 sing-box 订阅误返回的配置模板：顶层带 outbounds 数组，
+// 但内核解析器已剔除 selector、urltest、direct 等非节点出站。普通无效文本不应触发 UA 回退。
+func looksLikeBoxConfigTemplate(body []byte) bool {
+	var document struct {
+		Outbounds *[]json.RawMessage `json:"outbounds"`
+	}
+	return json.Unmarshal(body, &document) == nil && document.Outbounds != nil
+}
